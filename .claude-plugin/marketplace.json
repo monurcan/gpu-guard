@@ -1,0 +1,12 @@
+{
+  "name": "gpu-guard",
+  "description": "Shared-GPU etiquette for Claude Code",
+  "owner": { "name": "Onur Kaya" },
+  "plugins": [
+    {
+      "name": "gpu-guard",
+      "description": "Frees your GPU when a labmate asks for it in Slack",
+      "source": "./plugins/gpu-guard"
+    }
+  ]
+}

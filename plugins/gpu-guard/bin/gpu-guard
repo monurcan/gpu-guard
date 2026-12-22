@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# gpu-guard launcher. Runs a locked-down Claude Code session with the gpu-guard channel in tmux.
+#   gpu-guard start [-q]     start on this host (no-op if already running)
+#   gpu-guard stop           stop it
+#   gpu-guard attach         watch the session (detach with Ctrl-b d)
+#   gpu-guard status         is it running, and where
+#   gpu-guard autostart on|off   start automatically in interactive shells on GPU hosts
+set -euo pipefail
+
+STATE="${GPU_GUARD_STATE_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/channels/gpu-guard}"
+CONF="$STATE/config.env"
+SESSION=gpu-guard
+QUIET=0
+say() { [[ $QUIET == 1 ]] || echo "gpu-guard: $*"; }
+die() { echo "gpu-guard: $*" >&2; exit 1; }
+conf() { [[ -f $CONF ]] && sed -n "s/^$1=//p" "$CONF" | tail -1 | tr -d "\"'" || true; }
+
+lock_info() {  # prints "host age_seconds" of the running guard, if any
+  [[ -f $STATE/lock.json ]] || return 0
+  python3 - "$STATE/lock.json" <<'PY' 2>/dev/null || true
+import json, sys, time
+l = json.load(open(sys.argv[1])); print(l["host"], int(time.time() - l["ts"] / 1000))
+PY
+}
+
+start() {
+  [[ ${1:-} == -q ]] && QUIET=1
+  [[ -f $CONF ]] || die "not configured. Run /gpu-guard:setup in Claude Code first."
+  for c in tmux claude bun; do command -v $c >/dev/null || die "$c not found on PATH"; done
+  command -v nvidia-smi >/dev/null || die "nvidia-smi not found. Start gpu-guard on the GPU node."
+  if tmux has-session -t $SESSION 2>/dev/null; then say "already running on $(hostname -s)."; return 0; fi
+  read -r lhost lage <<<"$(lock_info)" || true
+  if [[ -n ${lhost:-} && $lhost != "$(hostname -s)" && ${lage:-999} -lt 90 ]]; then
+    say "already running on $lhost. Run 'gpu-guard stop' there first."; return 0
+  fi
+
+  local model plugin work
+  model="$(conf MODEL)"; model="${model:-sonnet}"
+  plugin="$(conf PLUGIN_REF)"; plugin="${plugin:-gpu-guard@gpu-guard}"
+  work="$STATE/session"; mkdir -p "$work"
+
+  # --tools ""          no Bash, Read, Edit, etc. Claude can only use gpu-guard's three tools.
+  # dontAsk             anything not pre-approved is denied instead of waiting at the terminal.
+  # ENABLE_TOOL_SEARCH  load the three tools upfront, since --tools "" also removes tool search.
+  local cmd
+  cmd="$(printf '%q ' env ENABLE_TOOL_SEARCH=false claude --name gpu-guard --model "$model" --tools "" \
+    --permission-mode dontAsk --allowedTools "mcp__plugin_gpu-guard_gpu-guard__*" \
+    --dangerously-load-development-channels "plugin:$plugin")"
+  tmux new-session -d -s $SESSION -x 160 -y 50 -c "$work" "$cmd"
+
+  # Answer the startup prompts. The dev-channel prompt is confirmed only if gpu-guard is the sole channel listed.
+  local pane
+  for _ in $(seq 60); do
+    sleep 1
+    tmux has-session -t $SESSION 2>/dev/null || die "Claude Code exited during startup. Run 'claude' once by hand to check login."
+    pane="$(tmux capture-pane -p -t $SESSION)"
+    if grep -q "Loading development channels" <<<"$pane"; then
+      grep -q "Channels: plugin:$plugin\s*$" <<<"$pane" || die "unexpected channel list in the prompt, not confirming. Check with 'gpu-guard attach'."
+      tmux send-keys -t $SESSION Enter
+    elif grep -q "Trust this folder?" <<<"$pane"; then
+      # Asked once, for gpu-guard's own empty working folder. "No, exit" is preselected, so move to "Yes".
+      grep -qF "$work" <<<"$pane" || grep -qF "${work/#$HOME/\~}" <<<"$pane" || die "unexpected folder in the trust prompt. Check with 'gpu-guard attach'."
+      tmux send-keys -t $SESSION Down; sleep 0.3
+      grep -q "❯ Yes, I trust this folder" <<<"$(tmux capture-pane -p -t $SESSION)" || die "could not select 'Yes' in the trust prompt. Check with 'gpu-guard attach'."
+      tmux send-keys -t $SESSION Enter
+    elif grep -qi "select login method\|Unable to connect to Anthropic" <<<"$pane"; then
+      tmux kill-session -t $SESSION; die "Claude Code can't start here (not logged in, or no connection). Run 'claude' once by hand."
+    elif grep -q "don't ask on\|for shortcuts" <<<"$pane"; then
+      say "running on $(hostname -s) in tmux session '$SESSION'. Watch it with 'gpu-guard attach'."
+      report_slack
+      return 0
+    fi
+  done
+  die "startup did not finish in 60 s. Look with 'gpu-guard attach'."
+}
+
+# The channel server posts one status line into the session once it has tried Slack. Show it.
+report_slack() {
+  local pane line
+  for _ in $(seq 30); do
+    sleep 1
+    pane="$(tmux capture-pane -p -J -S -200 -t $SESSION)"
+    line="$(grep -o "gpu-guard \(is listening\|is not listening\|could not connect\|is already running\|is still trying\)[^.]*" <<<"$pane" | tail -1 || true)"
+    if [[ -n $line ]]; then say "$line."; return 0; fi
+  done
+  if grep -q "waiting for your organization's policy" <<<"$pane"; then
+    say "Claude Code is still loading your organization's policy, and channel messages are dropped until it does. Check with 'gpu-guard attach'."
+  else
+    say "no word from Slack yet. Check with 'gpu-guard attach'."
+  fi
+}
+
+stop() {
+  if tmux has-session -t $SESSION 2>/dev/null; then tmux kill-session -t $SESSION; say "stopped on $(hostname -s)."
+  else say "not running on $(hostname -s)."; fi
+}
+
+status() {
+  if tmux has-session -t $SESSION 2>/dev/null; then say "running here ($(hostname -s))."; return 0; fi
+  read -r lhost lage <<<"$(lock_info)" || true
+  if [[ -n ${lhost:-} && ${lage:-999} -lt 90 ]]; then say "running on $lhost."; else say "not running."; fi
+}
+
+autostart() {
+  local rc="$HOME/.bashrc" begin="# >>> gpu-guard autostart >>>" end="# <<< gpu-guard autostart <<<"
+  case "${1:-}" in
+    on)
+      grep -qF "$begin" "$rc" 2>/dev/null && { say "autostart is already on."; return 0; }
+      cat >> "$rc" <<EOF
+$begin
+if [[ \$- == *i* && -z \${TMUX:-} ]] && command -v nvidia-smi >/dev/null 2>&1 && command -v gpu-guard >/dev/null 2>&1; then
+  (gpu-guard start -q >>"\${GPU_GUARD_STATE_DIR:-\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}/channels/gpu-guard}/autostart.log" 2>&1 &)
+fi
+$end
+EOF
+      say "autostart on. It starts in every interactive shell on a machine with nvidia-smi.";;
+    off)
+      [[ -f $rc ]] && sed -i "/$begin/,/$end/d" "$rc"; say "autostart off.";;
+    *) die "usage: gpu-guard autostart on|off";;
+  esac
+}
+
+case "${1:-}" in
+  start) shift; start "$@";;
+  stop) stop;;
+  attach) exec tmux attach -t $SESSION;;
+  status) status;;
+  autostart) shift; autostart "$@";;
+  *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 1;;
+esac

@@ -1,0 +1,9 @@
+{
+  "name": "gpu-guard",
+  "displayName": "GPU Guard",
+  "version": "0.2.0",
+  "description": "Slack channel that frees your GPU when a labmate asks for it. Set up once with /gpu-guard:setup, then run gpu-guard start on the GPU node.",
+  "author": { "name": "Onur Kaya" },
+  "license": "MIT",
+  "keywords": ["gpu", "slack", "channel", "hpc"]
+}

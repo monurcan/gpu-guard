@@ -1,0 +1,29 @@
+display_information:
+  name: GPU Guard
+  description: Frees a shared GPU when a friend asks for it
+features:
+  bot_user:
+    display_name: gpu-guard
+    always_online: true
+oauth_config:
+  scopes:
+    bot:
+      - channels:history
+      - groups:history
+      - mpim:history
+      - channels:read
+      - groups:read
+      - mpim:read
+      - users:read
+      - chat:write
+settings:
+  event_subscriptions:
+    bot_events:
+      - message.channels
+      - message.groups
+      - message.mpim
+  interactivity:
+    is_enabled: false
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false

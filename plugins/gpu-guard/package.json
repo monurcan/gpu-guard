@@ -1,0 +1,14 @@
+{
+  "name": "gpu-guard-channel",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun install --frozen-lockfile --no-summary 1>&2 && bun server.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@slack/socket-mode": "^3.2.1",
+    "@slack/web-api": "^8.10.0"
+  }
+}
